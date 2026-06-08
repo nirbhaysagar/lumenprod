@@ -9,6 +9,7 @@ router = APIRouter()
 class ChatRequest(BaseModel):
     question: str
     limit: int = Field(default=5, ge=1, le=10)
+    tag: str = None
 
 @router.post("/chat")
 async def chat_endpoint(request: ChatRequest):
@@ -22,14 +23,24 @@ async def chat_endpoint(request: ChatRequest):
         query_vector = get_embedding(request.question)
         
         # 2. Retrieve top matching items from database
-        # Use threshold of 0.25 to filter out completely irrelevant notes
+        # Fetch more to allow for tag filter if specified
+        fetch_limit = request.limit * 3 if request.tag else request.limit
         response = supabase.rpc("match_items", {
             "query_embedding": query_vector,
             "match_threshold": 0.25,
-            "match_count": request.limit
+            "match_count": fetch_limit
         }).execute()
         
         sources = response.data or []
+        
+        # Apply tag filter in-memory if specified
+        if request.tag:
+            sources = [
+                s for s in sources 
+                if s.get("tags") and request.tag.lower() in [t.lower() for t in s["tags"]]
+            ]
+            
+        sources = sources[:request.limit]
         
         # 3. Construct the RAG context string
         context_str = ""

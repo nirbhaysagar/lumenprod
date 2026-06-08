@@ -21,7 +21,12 @@ import {
   Lock,
   Mail,
   AlertCircle,
-  FolderPlus
+  FolderPlus,
+  Compass,
+  Send,
+  HelpCircle,
+  Hash,
+  X
 } from "lucide-react";
 
 export default function Home() {
@@ -39,10 +44,20 @@ export default function Home() {
   const [activeTab, setActiveTab] = useState<"inbox" | "chat">("inbox");
   const [items, setItems] = useState<any[]>([]);
   const [relations, setRelations] = useState<any[]>([]);
+  const [uniqueTags, setUniqueTags] = useState<string[]>([]);
   const [itemsLoading, setItemsLoading] = useState(false);
+  
+  // Semantic Search State
   const [searchQuery, setSearchQuery] = useState("");
   const [searchResults, setSearchResults] = useState<any[] | null>(null);
   const [searchLoading, setSearchLoading] = useState(false);
+  const [selectedTagScope, setSelectedTagScope] = useState<string | null>(null);
+  
+  // RAG Chat State
+  const [chatInput, setChatInput] = useState("");
+  const [chatMessages, setChatMessages] = useState<any[]>([]);
+  const [chatLoading, setChatLoading] = useState(false);
+  const chatBottomRef = useRef<HTMLDivElement>(null);
   
   // Ingestion State
   const [quickNote, setQuickNote] = useState("");
@@ -81,7 +96,20 @@ export default function Home() {
         .order("created_at", { ascending: false });
 
       if (itemsError) throw itemsError;
-      setItems(itemsData || []);
+      
+      const loadedItems = itemsData || [];
+      setItems(loadedItems);
+
+      // Extract unique tags for filtering
+      const tagsSet = new Set<string>();
+      loadedItems.forEach(item => {
+        if (item.tags && Array.isArray(item.tags)) {
+          item.tags.forEach((t: string) => {
+            if (t.trim()) tagsSet.add(t.trim().lowerCase?.() || t.trim());
+          });
+        }
+      });
+      setUniqueTags(Array.from(tagsSet));
 
       // Fetch links/relations between items
       const { data: relData, error: relError } = await supabase
@@ -103,6 +131,48 @@ export default function Home() {
       fetchBrainData();
     }
   }, [session]);
+
+  // Debounced Semantic Search trigger
+  useEffect(() => {
+    const delayDebounceFn = setTimeout(async () => {
+      if (searchQuery.trim() || selectedTagScope) {
+        setSearchLoading(true);
+        try {
+          // If query is empty but tag is selected, we can search for a generic placeholder or filter locally
+          const queryText = searchQuery.trim() || " ";
+          const response = await fetch("http://localhost:8000/search", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              query: queryText,
+              threshold: searchQuery.trim() ? 0.2 : 0.0, // Low threshold if just filtering by tag
+              limit: 50,
+              tag: selectedTagScope || undefined
+            })
+          });
+
+          if (!response.ok) throw new Error("Search failed");
+          const data = await response.json();
+          if (data.status === "success") {
+            setSearchResults(data.results || []);
+          }
+        } catch (e) {
+          console.error("Semantic search error:", e);
+        } finally {
+          setSearchLoading(false);
+        }
+      } else {
+        setSearchResults(null);
+      }
+    }, 350);
+
+    return () => clearTimeout(delayDebounceFn);
+  }, [searchQuery, selectedTagScope]);
+
+  // Scroll chat window to bottom on new messages
+  useEffect(() => {
+    chatBottomRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [chatMessages, chatLoading]);
 
   // Auth Operations
   const handleAuth = async (e: React.FormEvent) => {
@@ -145,7 +215,6 @@ export default function Home() {
       if (!response.ok) throw new Error("Backend save failed");
       
       setQuickNote("");
-      // Refresh items list
       await fetchBrainData();
     } catch (e) {
       console.error("Save note error:", e);
@@ -195,6 +264,61 @@ export default function Home() {
     if (file) handleFileUpload(file);
   };
 
+  // Conversational RAG Chat Action
+  const handleSendChatMessage = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const queryText = chatInput.trim();
+    if (!queryText || chatLoading) return;
+
+    setChatInput("");
+    // 1. Add user message to stack
+    const updatedMessages = [...chatMessages, { role: "user", text: queryText, tagScope: selectedTagScope }];
+    setChatMessages(updatedMessages);
+    setChatLoading(true);
+
+    try {
+      // 2. Query /chat backend endpoint
+      const response = await fetch("http://localhost:8000/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          question: queryText,
+          limit: 5,
+          tag: selectedTagScope || undefined
+        })
+      });
+
+      if (!response.ok) throw new Error("Chat generation request failed.");
+      const data = await response.json();
+
+      if (data.status === "success") {
+        // 3. Add bot RAG response + returned citations to stack
+        setChatMessages([
+          ...updatedMessages,
+          {
+            role: "bot",
+            text: data.answer,
+            sources: data.sources || []
+          }
+        ]);
+      } else {
+        throw new Error(data.detail || "Chat failed");
+      }
+    } catch (err: any) {
+      console.error("RAG Chat Error:", err);
+      setChatMessages([
+        ...updatedMessages,
+        {
+          role: "bot",
+          text: `⚠️ Error: Could not generate answer. Make sure the local backend API server is active. (${err.message || err})`,
+          sources: []
+        }
+      ]);
+    } finally {
+      setChatLoading(false);
+    }
+  };
+
   // Helper to map connections/relations count in memory
   const getConnectionsCount = (itemId: number) => {
     return relations.filter(r => r.source_id === itemId || r.target_id === itemId).length;
@@ -209,13 +333,42 @@ export default function Home() {
     return items.filter(item => matchedRelIds.includes(item.id));
   };
 
+  // Helper to parse message text and render clickable citations
+  const renderMessageTextWithCitations = (text: string, sources: any[]) => {
+    if (!sources || sources.length === 0) return <span>{text}</span>;
+
+    // Splitting text by [1], [2] brackets regex
+    const parts = text.split(/(\[\d+\])/g);
+    return parts.map((part, index) => {
+      const match = part.match(/^\[(\d+)\]$/);
+      if (match) {
+        const sourceIndex = parseInt(match[1], 10) - 1;
+        const sourceCard = sources[sourceIndex];
+        
+        if (sourceCard) {
+          return (
+            <button
+              key={index}
+              onClick={() => setSelectedItem(sourceCard)}
+              className="mx-0.5 px-1.5 py-0.5 bg-blue-900/30 hover:bg-blue-800/40 border border-blue-700/60 hover:border-blue-500 text-[10px] text-blue-300 font-bold rounded inline-flex items-center cursor-pointer transition transform active:scale-95 duration-100"
+              title={sourceCard.summary || sourceCard.content.substring(0, 80) + "..."}
+            >
+              {part}
+            </button>
+          );
+        }
+      }
+      return <span key={index}>{part}</span>;
+    });
+  };
+
   // Formatter for Dates
   const formatDate = (dateString: string) => {
+    if (!dateString) return "";
     const date = new Date(dateString);
     return date.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
   };
 
-  // Inline styling for spinner
   if (authLoading) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-[#0c0c10]">
@@ -246,7 +399,7 @@ export default function Home() {
           <div className="flex border-b border-zinc-800 mb-6">
             <button
               onClick={() => setAuthMode("login")}
-              className={`flex-1 pb-3 text-sm font-medium transition-colors ${
+              className={`flex-1 pb-3 text-sm font-medium transition-colors cursor-pointer ${
                 authMode === "login" ? "text-blue-500 border-b-2 border-blue-500" : "text-zinc-400 hover:text-white"
               }`}
             >
@@ -254,7 +407,7 @@ export default function Home() {
             </button>
             <button
               onClick={() => setAuthMode("signup")}
-              className={`flex-1 pb-3 text-sm font-medium transition-colors ${
+              className={`flex-1 pb-3 text-sm font-medium transition-colors cursor-pointer ${
                 authMode === "signup" ? "text-blue-500 border-b-2 border-blue-500" : "text-zinc-400 hover:text-white"
               }`}
             >
@@ -319,6 +472,8 @@ export default function Home() {
       </div>
     );
   }
+
+  const displayedItems = searchResults !== null ? searchResults : items;
 
   // ----------------------------------------------------
   // MAIN DASHBOARD VIEW
@@ -395,22 +550,54 @@ export default function Home() {
           <h2 className="text-md font-semibold text-white tracking-wide">
             {activeTab === "inbox" ? "Knowledge Inbox" : "Ask Your Brain"}
           </h2>
-          <div className="flex items-center gap-3 w-72">
-            <div className="relative w-full">
-              <Search className="absolute left-2.5 top-2.5 w-4 h-4 text-zinc-500" />
-              <input
-                type="text"
-                placeholder="Search by meaning..."
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                className="w-full pl-9 pr-4 py-1.5 bg-zinc-900/50 border border-zinc-800 rounded-lg text-xs text-white placeholder-zinc-500 outline-none focus:border-blue-500 transition"
-              />
-            </div>
+          
+          <div className="flex items-center gap-3">
+            {/* Ask This Collection Scope Tag Selector */}
+            {uniqueTags.length > 0 && (
+              <div className="flex items-center gap-1.5 bg-zinc-900/80 border border-zinc-800/80 rounded-lg px-2 py-1 text-xs">
+                <Compass className="w-3.5 h-3.5 text-purple-400" />
+                <select
+                  value={selectedTagScope || ""}
+                  onChange={(e) => setSelectedTagScope(e.target.value || null)}
+                  className="bg-transparent text-zinc-300 outline-none pr-2 text-xs cursor-pointer font-medium"
+                >
+                  <option value="" className="bg-zinc-950 text-zinc-400">All Collections</option>
+                  {uniqueTags.map(tag => (
+                    <option key={tag} value={tag} className="bg-zinc-950 text-zinc-200">#{tag}</option>
+                  ))}
+                </select>
+                {selectedTagScope && (
+                  <button 
+                    onClick={() => setSelectedTagScope(null)}
+                    className="p-0.5 text-zinc-500 hover:text-white cursor-pointer"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* Semantic Search bar */}
+            {activeTab === "inbox" && (
+              <div className="relative w-64">
+                <Search className="absolute left-2.5 top-2.5 w-4 h-4 text-zinc-500" />
+                <input
+                  type="text"
+                  placeholder="Semantic search..."
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  className="w-full pl-9 pr-4 py-1.5 bg-zinc-900/50 border border-zinc-800 rounded-lg text-xs text-white placeholder-zinc-500 outline-none focus:border-blue-500 transition"
+                />
+                {searchLoading && (
+                  <Loader2 className="absolute right-2.5 top-2.5 w-4 h-4 text-blue-500 animate-spin" />
+                )}
+              </div>
+            )}
           </div>
         </header>
 
         {/* Page Tab Render */}
-        <div className="flex-1 overflow-y-auto p-6">
+        <div className="flex-1 overflow-y-auto p-6 flex flex-col min-h-0">
           {activeTab === "inbox" ? (
             // ----------------------------------------------------
             // INBOX WORKSPACE
@@ -483,24 +670,37 @@ export default function Home() {
 
               {/* Cards Grid */}
               <div>
-                <h3 className="text-xs font-bold text-zinc-500 uppercase tracking-widest mb-4">Saved Knowledge Nodes</h3>
+                <div className="flex items-center justify-between mb-4">
+                  <h3 className="text-xs font-bold text-zinc-500 uppercase tracking-widest">
+                    {searchResults !== null ? "Search Results" : "Saved Knowledge Nodes"}
+                  </h3>
+                  {searchResults !== null && (
+                    <button 
+                      onClick={() => { setSearchQuery(""); setSelectedTagScope(null); }}
+                      className="text-xs text-blue-400 hover:underline cursor-pointer"
+                    >
+                      Clear filters
+                    </button>
+                  )}
+                </div>
                 
                 {itemsLoading ? (
                   <div className="flex items-center justify-center py-20">
                     <Loader2 className="w-8 h-8 text-blue-500 animate-spin" />
                   </div>
-                ) : items.length === 0 ? (
+                ) : displayedItems.length === 0 ? (
                   <div className="text-center py-20 border border-zinc-900 rounded-2xl bg-zinc-950/10">
-                    <p className="text-zinc-500 text-sm">Your second brain is empty.</p>
-                    <p className="text-xs text-zinc-600 mt-1">Use the Chrome extension or write a quick note to add knowledge.</p>
+                    <p className="text-zinc-500 text-sm">No knowledge nodes found matching filters.</p>
+                    <p className="text-xs text-zinc-600 mt-1">Try another search query or scope tag.</p>
                   </div>
                 ) : (
                   <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                    {items.map((item) => {
+                    {displayedItems.map((item) => {
                       const connections = getConnectionsCount(item.id);
                       const source_type = item.metadata?.source_type || "note";
                       const filename = item.metadata?.filename;
                       const source_url = item.metadata?.url;
+                      const matchPct = item.similarity ? Math.round(item.similarity * 100) : null;
 
                       return (
                         <div
@@ -554,7 +754,13 @@ export default function Home() {
                             )}
                             
                             <div className="flex items-center justify-between text-[10px] text-zinc-500 font-semibold mt-1">
-                              <span className="text-zinc-500">ID: {item.id}</span>
+                              <span className="text-zinc-500">
+                                {matchPct !== null ? (
+                                  <span className="text-emerald-400">🎯 {matchPct}% match</span>
+                                ) : (
+                                  `ID: ${item.id}`
+                                )}
+                              </span>
                               {connections > 0 && (
                                 <span className="text-blue-400 flex items-center gap-1">
                                   <span>🔗 {connections} connections</span>
@@ -571,16 +777,115 @@ export default function Home() {
             </div>
           ) : (
             // ----------------------------------------------------
-            // CHAT WORKSPACE SKELETON (Week 7 Target)
+            // CHAT WORKSPACE (Day 2/3 of Phase 4)
             // ----------------------------------------------------
-            <div className="h-full flex flex-col justify-center items-center text-center p-8 border border-zinc-900 rounded-2xl bg-zinc-950/10">
-              <div className="w-12 h-12 rounded-xl bg-purple-500/10 border border-purple-500/30 flex items-center justify-center mb-4 text-purple-400">
-                <MessageSquare className="w-6 h-6" />
+            <div className="flex-1 flex flex-col justify-between min-h-0 bg-[#0e0e13]/40 border border-zinc-800/60 rounded-2xl overflow-hidden glass-panel">
+              {/* Chat Message Panel */}
+              <div className="flex-1 overflow-y-auto p-4 space-y-4">
+                {chatMessages.length === 0 ? (
+                  <div className="h-full flex flex-col items-center justify-center text-center p-8 max-w-lg mx-auto">
+                    <div className="w-10 h-10 rounded-lg bg-blue-500/10 border border-blue-500/30 flex items-center justify-center mb-4 text-blue-400">
+                      <Sparkles className="w-5 h-5 animate-pulse" />
+                    </div>
+                    <h3 className="text-md font-bold text-white tracking-wide">Lumen Second Brain Chat</h3>
+                    <p className="text-xs text-zinc-500 mt-2 leading-relaxed">
+                      Ask questions grounded directly in your own knowledge. Any query will search your notes and return cited facts.
+                    </p>
+                    
+                    {selectedTagScope && (
+                      <div className="mt-4 px-3 py-1 bg-purple-950/20 border border-purple-900/50 text-purple-400 rounded-full text-xs inline-flex items-center gap-1.5">
+                        <Compass className="w-3.5 h-3.5" />
+                        <span>Scoped to #{selectedTagScope} collection</span>
+                      </div>
+                    )}
+
+                    <div className="mt-6 w-full grid grid-cols-2 gap-3 text-left">
+                      <button 
+                        onClick={() => setChatInput("What is the Lumen pricing?")}
+                        className="p-3 bg-zinc-900/30 hover:bg-zinc-900/60 border border-zinc-800/80 rounded-xl text-[11px] text-zinc-400 hover:text-white transition cursor-pointer"
+                      >
+                        "What is the Lumen pricing?"
+                      </button>
+                      <button 
+                        onClick={() => setChatInput("Show me what I know about AI context tools")}
+                        className="p-3 bg-zinc-900/30 hover:bg-zinc-900/60 border border-zinc-800/80 rounded-xl text-[11px] text-zinc-400 hover:text-white transition cursor-pointer"
+                      >
+                        "Show me my notes on AI tools"
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-4">
+                    {chatMessages.map((msg, index) => (
+                      <div
+                        key={index}
+                        className={`flex gap-3 max-w-[85%] ${msg.role === "user" ? "ml-auto flex-row-reverse" : "mr-auto"}`}
+                      >
+                        <div className={`w-8 h-8 rounded-full flex items-center justify-center flex-shrink-0 text-xs font-semibold border ${
+                          msg.role === "user" 
+                            ? "bg-zinc-800 text-blue-400 border-zinc-700" 
+                            : "bg-gradient-to-tr from-blue-500 to-purple-600 text-white border-blue-500/20 shadow"
+                        }`}>
+                          {msg.role === "user" ? "U" : <Sparkles className="w-3.5 h-3.5" />}
+                        </div>
+                        
+                        <div className="space-y-2">
+                          <div className={`p-4.5 rounded-2xl text-xs leading-relaxed ${
+                            msg.role === "user" 
+                              ? "bg-blue-600/10 border border-blue-500/30 text-zinc-200" 
+                              : "bg-zinc-900/60 border border-zinc-850 text-zinc-200"
+                          }`}>
+                            {msg.role === "user" ? (
+                              <span>{msg.text}</span>
+                            ) : (
+                              renderMessageTextWithCitations(msg.text, msg.sources)
+                            )}
+                          </div>
+
+                          {/* Message collection Scope indicator */}
+                          {msg.role === "user" && msg.tagScope && (
+                            <p className="text-[10px] text-zinc-500 text-right pr-2">
+                              scoped to #{msg.tagScope}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                    
+                    {/* loading indicator */}
+                    {chatLoading && (
+                      <div className="flex gap-3 max-w-[85%] mr-auto">
+                        <div className="w-8 h-8 rounded-full bg-gradient-to-tr from-blue-500 to-purple-600 text-white flex items-center justify-center shadow">
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        </div>
+                        <div className="p-4 bg-zinc-900/60 border border-zinc-850 rounded-2xl text-xs text-zinc-500 italic">
+                          Searching vector engine and generating cited answer...
+                        </div>
+                      </div>
+                    )}
+                    <div ref={chatBottomRef} />
+                  </div>
+                )}
               </div>
-              <h3 className="text-lg font-semibold text-white">Brain Chat Q&A is Coming</h3>
-              <p className="text-sm text-zinc-500 max-w-sm mt-1.5">
-                Week 7 task. We will connect the FastAPI `/chat` endpoint to ask questions and stream cited answers here.
-              </p>
+
+              {/* Chat Input Field */}
+              <form onSubmit={handleSendChatMessage} className="p-4 border-t border-zinc-800/80 bg-zinc-950/20 flex gap-2">
+                <input
+                  type="text"
+                  placeholder={selectedTagScope ? `Ask about #${selectedTagScope} collection...` : "Ask a question from your brain..."}
+                  value={chatInput}
+                  onChange={(e) => setChatInput(e.target.value)}
+                  className="flex-1 bg-zinc-900/50 border border-zinc-800 rounded-xl px-4 py-2.5 text-xs text-white placeholder-zinc-500 outline-none focus:border-blue-500 transition"
+                  disabled={chatLoading}
+                />
+                <button
+                  type="submit"
+                  disabled={chatLoading || !chatInput.trim()}
+                  className="px-4 py-2.5 bg-gradient-to-r from-blue-500 to-purple-600 disabled:opacity-30 text-white rounded-xl text-xs font-semibold flex items-center justify-center cursor-pointer transition active:scale-[0.98]"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                </button>
+              </form>
             </div>
           )}
         </div>
